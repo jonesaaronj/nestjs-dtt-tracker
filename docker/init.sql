@@ -1,0 +1,3 @@
+CREATE USER owner;
+CREATE DATABASE tracker_db;
+GRANT ALL PRIVILEGES ON DATABASE tracker_db TO owner;

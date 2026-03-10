@@ -1,0 +1,37 @@
+services:
+  nestjs-tracker-app:
+    container_name: nestjs-tracker-app
+    build:
+      context: .
+      dockerfile: ./docker/Dockerfile
+    ports:
+      - '${PORT}:${PORT}'
+    volumes:
+      - './:/usr/src/app'
+      - '/usr/src/app/node_modules'
+    networks:
+      - nestjs-net
+    depends_on:
+      - tracker-postgres-db
+
+  tracker-postgres-db:
+    container_name: tracker-postgres-db
+    image: postgres:16-alpine
+    restart: always
+    env_file:
+      - .env
+    environment:
+      PGPORT: ${POSTGRES_PORT}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - ./docker/init.sql:/docker-entrypoint-initdb.d/init.sql
+      - ./docker/postgres_data:/var/lib/postgresql/data
+    ports:
+      - '${POSTGRES_PORT}:${POSTGRES_PORT}'
+    networks:
+      - nestjs-net
+
+networks:
+  nestjs-net:
