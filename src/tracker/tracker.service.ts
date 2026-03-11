@@ -1,5 +1,5 @@
-import { Injectable } from '@nestjs/common';
-import { Not, Repository } from 'typeorm';
+import { HttpException, HttpStatus, Inject, Injectable } from '@nestjs/common';
+import { Repository } from 'typeorm';
 import { Tracker } from './entity/tracker.entity';
 import { Peer, TrackerEvent } from './tracker.types';
 import { encodeToString } from 'bencodec';
@@ -8,7 +8,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { HttpService } from '@nestjs/axios';
 import axios from 'axios';
 import z from 'zod';
-import { info } from 'console';
+import { CACHE_MANAGER, Cache } from '@nestjs/cache-manager';
 
 const StatsSchema = z.object({
   downloaded: z.number(),
@@ -17,6 +17,11 @@ const StatsSchema = z.object({
 
 type Stats = z.infer<typeof StatsSchema>;
 
+const HourMs = 1000 * 60 * 60;
+
+const statsKey = (userKey: string) => `stats:${userKey}`;
+const torrentKey = (infoHash: string) => `torrent:${infoHash}`;
+
 @Injectable()
 export class TrackerService {
   constructor(
@@ -24,9 +29,39 @@ export class TrackerService {
 
     private readonly httpService: HttpService,
 
+    @Inject(CACHE_MANAGER)
+    private readonly cacheManager: Cache,
+
     @InjectRepository(Tracker)
     private readonly trackerRepository: Repository<Tracker>,
   ) {}
+
+  async fetchIsAllowed(infoHash: string): Promise<boolean> {
+    const url = this.configService.get<string>('ORCHESTRATOR_URL');
+
+    // TODO: attach jwt?
+    return axios
+      .get<{ success: boolean }>(url + '/torrents/allowed', {
+        params: { infoHash },
+      })
+      .then((e) => e.data.success);
+  }
+
+  async isAllowed(infoHash: string, ttl: number): Promise<boolean> {
+    return this.cacheManager
+      .get<boolean>(torrentKey(infoHash))
+      .then(async (isAllowed) => {
+        if (isAllowed === undefined) {
+          isAllowed = await this.fetchIsAllowed(infoHash);
+          void this.cacheManager.set<boolean>(
+            torrentKey(infoHash),
+            isAllowed,
+            ttl,
+          );
+        }
+        return isAllowed;
+      });
+  }
 
   async registerStats(
     infoHash: string,
@@ -37,18 +72,42 @@ export class TrackerService {
     const url = this.configService.get<string>('ORCHESTRATOR_URL');
 
     // TODO: attach jwt?
-    const fetchStats = async (): Promise<Stats> => {
-      const response = await axios.post(url + '/ratio/report', {
+    return axios
+      .post(url + '/stats/report', {
         infoHash,
         peerId,
         uploaded,
         downloaded,
-      });
+      })
+      .then((response) => StatsSchema.parse(response.data));
+  }
 
-      return StatsSchema.parse(response.data);
-    };
+  async getStats(
+    infoHash: string,
+    userKey: string,
+    peerId: string,
+    uploaded: number,
+    downloaded: number,
+    ttl: number,
+  ): Promise<Stats> {
+    // start the register stats request
+    const statsPromise = this.registerStats(
+      infoHash,
+      peerId,
+      uploaded,
+      downloaded,
+    );
 
-    return await fetchStats();
+    // get the cache or await the register
+    const stats =
+      (await this.cacheManager.get<Stats>(statsKey(userKey))) ??
+      (await statsPromise);
+
+    // update cache in background
+    void (async () =>
+      this.cacheManager.set<Stats>(statsKey(userKey), await statsPromise, ttl));
+
+    return stats;
   }
 
   async register(
@@ -60,17 +119,8 @@ export class TrackerService {
     uploaded: number,
     downloaded: number,
     event: TrackerEvent,
-  ): Promise<void> {
-    const { uploaded: up, downloaded: down } = await this.registerStats(
-      infoHash,
-      peerId,
-      uploaded,
-      downloaded,
-    );
-
-    const ratio = down / up;
-
-    // TODO: do something with ratio
+  ): Promise<Stats> {
+    // always allow tracker to register user
     await this.trackerRepository.upsert(
       {
         infoHash,
@@ -82,15 +132,27 @@ export class TrackerService {
       },
       [infoHash, userKey],
     );
+
+    return await this.getStats(
+      infoHash,
+      userKey,
+      peerId,
+      uploaded,
+      downloaded,
+      HourMs,
+    );
   }
 
-  async findPeers(infoHash: string, userKey: string): Promise<Tracker[]> {
-    const ratio = this.configService.get<number>('TRACKER_RATIO', 1);
-    const userRatio = 1; // TODO: await this.getRatio(userKey);
-    const allowPeers = userRatio >= ratio;
-    return allowPeers
-      ? this.trackerRepository.findBy({ infoHash, userKey: Not(userKey) })
-      : [];
+  async findRandomPeers(
+    data: Partial<Tracker>,
+    limit: number,
+  ): Promise<Tracker[]> {
+    return this.trackerRepository
+      .createQueryBuilder()
+      .where(data)
+      .orderBy('RANDOM()')
+      .limit(limit)
+      .getMany();
   }
 
   ipToHex(ip: string): string {
@@ -122,6 +184,32 @@ export class TrackerService {
     return encodeToString({ interval, peers });
   }
 
+  isPeersAllowed(stats: Stats): boolean {
+    const trackerRatio = this.configService.get<number>('TRACKER_RATIO', 1);
+    const uploadAllowance = this.configService.get<number>(
+      'TRACKER_UPLOAD_ALLOWANCE_BYTES',
+      1,
+    );
+
+    const ratio = (uploadAllowance + stats.uploaded) / stats.downloaded;
+    return ratio > trackerRatio;
+  }
+
+  async getPeers(
+    infoHash: string,
+    userKey: string,
+    stats: Stats,
+    noPeerId: boolean,
+  ): Promise<{ ip: string; port: number; id?: string }[]> {
+    return this.findRandomPeers({ infoHash, userKey }, 50).then((e) =>
+      e.map((e) => ({
+        ip: e.ip,
+        port: e.port,
+        ...(noPeerId ? {} : { id: e.peerId }),
+      })),
+    );
+  }
+
   async handleAnnounce(
     userKey: string,
     infoHash: string,
@@ -135,8 +223,11 @@ export class TrackerService {
     noPeerId: boolean,
     compact: boolean,
   ) {
-    // TODO: validate user
-    await this.register(
+    if (!(await this.isAllowed(infoHash, HourMs))) {
+      throw new HttpException('Forbidden', HttpStatus.FORBIDDEN);
+    }
+
+    const stats = await this.register(
       infoHash,
       userKey,
       peerId,
@@ -147,13 +238,9 @@ export class TrackerService {
       event,
     );
 
-    const peers = (await this.findPeers(infoHash, userKey)).map(
-      ({ peerId, ip, port }) => ({
-        ...(noPeerId ? {} : { id: peerId }),
-        ip,
-        port,
-      }),
-    );
+    const peers = this.isPeersAllowed(stats)
+      ? await this.getPeers(infoHash, userKey, stats, noPeerId)
+      : [];
 
     return this.encodeTrackerResponse(peers, !!compact);
   }

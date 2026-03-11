@@ -4,6 +4,7 @@ import { TrackerController } from './tracker.controller';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { Tracker } from './entity/tracker.entity';
 import { HttpModule } from '@nestjs/axios';
+import { CacheModule } from '@nestjs/cache-manager';
 
 @Module({
   imports: [
@@ -12,6 +13,7 @@ import { HttpModule } from '@nestjs/axios';
       maxRedirects: 5,
     }),
     TypeOrmModule.forFeature([Tracker]),
+    CacheModule.register(),
   ],
   providers: [TrackerService],
   controllers: [TrackerController],
