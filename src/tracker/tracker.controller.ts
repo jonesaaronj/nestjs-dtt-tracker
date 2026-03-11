@@ -1,7 +1,6 @@
 import { Controller, Get, Ip, Param, Query } from '@nestjs/common';
 import { AnnounceRequestDto } from './dto/AnnounceRequest.dto';
 import { TrackerService } from './tracker.service';
-import { ScrapeRequestDto } from './dto/ScrapeRequest.dto';
 
 @Controller('tracker')
 export class TrackerController {
@@ -30,8 +29,8 @@ export class TrackerController {
     );
   }
 
-  @Get('/:userKey/scrape')
-  scrape(@Param('userKey') userKey: string, @Query() query: ScrapeRequestDto) {
-    //return this.trackerService.handleScrape(userKey, query.infoHash ?? []);
-  }
+  // @Get('/:userKey/scrape')
+  // scrape(@Param('userKey') userKey: string, @Query() query: ScrapeRequestDto) {
+  //   //return this.trackerService.handleScrape(userKey, query.infoHash ?? []);
+  // }
 }
