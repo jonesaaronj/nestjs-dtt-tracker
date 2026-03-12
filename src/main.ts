@@ -1,16 +1,26 @@
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
-import cookieParser from 'cookie-parser';
 import { ConfigService } from '@nestjs/config';
 import { ValidationPipe } from '@nestjs/common';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
+import {
+  FastifyAdapter,
+  NestFastifyApplication,
+} from '@nestjs/platform-fastify';
+import fastifyCookie from '@fastify/cookie';
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create<NestFastifyApplication>(
+    AppModule,
+    new FastifyAdapter(), // Use the Fastify adapter
+  );
 
   const configService = app.get<ConfigService>(ConfigService);
   app.useGlobalPipes(new ValidationPipe());
-  app.use(cookieParser());
+
+  await app.register(fastifyCookie, {
+    secret: 'my-secret', // Optional: for signed cookies
+  });
 
   const config = new DocumentBuilder()
     .addBearerAuth(
@@ -28,4 +38,5 @@ async function bootstrap() {
 
   await app.listen(configService.get<number>('PORT', 3000));
 }
-bootstrap();
+
+void bootstrap();
